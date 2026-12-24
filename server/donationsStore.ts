@@ -21,7 +21,15 @@ import { publicCenters } from './centersStore.ts';
 import { getActiveValidatedEmergencies } from './editorialStore.ts';
 import { getOrCreateShortLink } from './shortLinksStore.ts';
 import type { ConsentRecord } from './consent.ts';
-import { loadPersisted, savePersisted } from './persistence.ts';
+import {
+  firstValidDate,
+  flushDiscarded,
+  getLoadedSnapshotSavedAt,
+  loadPersisted,
+  logHydrationSummary,
+  recordDiscarded,
+  savePersisted,
+} from './persistence.ts';
 
 interface InternalDonationLot extends DonationLot {
   private_contact_enc: string;
@@ -357,8 +365,18 @@ export function createDonationLot(input: {
     `Entidad verificada en ${center.province}`;
 
   const datePart = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-  const code = crypto.randomBytes(2).toString('hex').toUpperCase();
-  const folio = `DON-EC-${datePart}-${code}`;
+  const existingFolios = new Set(lotsStore.map((lot) => lot.folio.trim().toUpperCase()));
+  let folio = '';
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    const code = crypto.randomBytes(2).toString('hex').toUpperCase();
+    const candidate = `DON-EC-${datePart}-${code}`;
+    if (existingFolios.has(candidate)) continue;
+    folio = candidate;
+    break;
+  }
+  if (!folio) {
+    return { error: 'No se pudo generar un folio único para el lote. Vuelve a intentarlo.' };
+  }
   const now = new Date().toISOString();
 
   const shortLink = getOrCreateShortLink({
@@ -458,21 +476,322 @@ function persistDonationsState(): boolean {
   });
 }
 
-const savedDonations = loadPersisted<DonationsPersistedState>('donations');
-if (savedDonations) {
-  if (Array.isArray(savedDonations.lots)) {
-    for (const lot of savedDonations.lots) {
-      if (lot && typeof lot.folio === 'string') lotsStore.push(lot);
-    }
+const VALID_TRACKING_STATUSES = new Set<DonationTrackingStatus>([
+  'comprometido',
+  'almacenado',
+  'en_transito',
+  'recibido_en_destino',
+  'entregado',
+  'verificado',
+]);
+
+type PersistedQrConfirmation = NonNullable<DonationLot['qr_confirmation']> & {
+  receiver_name: string;
+  receiver_note: string | null;
+  evidence_photo_sha256: string | null;
+};
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function isStringOrNull(value: unknown): value is string | null {
+  return value === null || typeof value === 'string';
+}
+
+function parsePersistedConsent(raw: unknown): ConsentRecord | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  if (!isNonEmptyString(raw.version) || !isNonEmptyString(raw.accepted_at)) return undefined;
+  return { version: raw.version, accepted_at: raw.accepted_at };
+}
+
+function parsePersistedHistoryEntry(raw: unknown): DonationLot['history'][number] | null {
+  if (!isPlainObject(raw)) return null;
+  if (!VALID_TRACKING_STATUSES.has(raw.status as DonationTrackingStatus)) return null;
+  if (!isNonEmptyString(raw.timestamp)) return null;
+  if (typeof raw.note !== 'string') return null;
+  return {
+    status: raw.status as DonationTrackingStatus,
+    timestamp: raw.timestamp,
+    note: raw.note,
+  };
+}
+
+function parsePersistedQrConfirmation(
+  raw: unknown,
+  fallbackDate: string,
+): { qr: PersistedQrConfirmation; repaired: boolean } | null {
+  if (!isPlainObject(raw)) return null;
+  if (typeof raw.receiver_name !== 'string') return null;
+  if (!isStringOrNull(raw.receiver_note)) return null;
+  if (typeof raw.has_signature !== 'boolean') return null;
+  if (!isStringOrNull(raw.evidence_photo_sha256)) return null;
+  if (raw.source_mode !== 'online' && raw.source_mode !== 'offline_sync') return null;
+  const confirmedAt = firstValidDate(raw.confirmed_at, fallbackDate);
+  if (!confirmedAt) return null;
+  return {
+    qr: {
+      confirmed_at: confirmedAt,
+      receiver_name: raw.receiver_name,
+      receiver_note: raw.receiver_note,
+      has_signature: raw.has_signature,
+      evidence_photo_sha256: raw.evidence_photo_sha256,
+      source_mode: raw.source_mode,
+    },
+    repaired: confirmedAt !== raw.confirmed_at,
+  };
+}
+
+/**
+ * Reconstruye un lote desde la instantánea solo con los campos conocidos.
+ * Las fechas secundarias se reparan con la primera fecha válida disponible;
+ * un registro con forma inválida o sin ninguna fecha recuperable se descarta
+ * en lugar de entrar a memoria con tipos que romperían el listado o el QR.
+ */
+function parsePersistedDonationLot(
+  raw: unknown,
+  savedAt: string | null,
+): { lot: InternalDonationLot; repaired: boolean } | null {
+  if (!isPlainObject(raw)) return null;
+  if (!isNonEmptyString(raw.folio)) return null;
+  if (!VALID_ACTOR_TYPES.has(raw.actor_type as DonorActorType)) return null;
+  if (typeof raw.donor_name !== 'string') return null;
+  if (raw.donor_public !== undefined && typeof raw.donor_public !== 'boolean') return null;
+  if (!VALID_INTENTS.has(raw.intent as DonorIntentType)) return null;
+  if (!VALID_CATEGORIES.has(raw.category as NeedCategory)) return null;
+  if (typeof raw.item_description !== 'string') return null;
+  if (typeof raw.quantity !== 'string') return null;
+  if (typeof raw.origin_province !== 'string') return null;
+  if (!isNonEmptyString(raw.target_center_slug)) return null;
+  if (typeof raw.target_center_name !== 'string') return null;
+  if (typeof raw.target_province !== 'string') return null;
+  if (
+    typeof raw.priority_score !== 'number' ||
+    !Number.isFinite(raw.priority_score) ||
+    raw.priority_score < 0 ||
+    raw.priority_score > 100
+  ) {
+    return null;
   }
-  if (Array.isArray(savedDonations.qr_idempotency)) {
-    for (const entry of savedDonations.qr_idempotency) {
-      if (Array.isArray(entry) && typeof entry[0] === 'string' && typeof entry[1] === 'string') {
-        qrIdempotencyMap.set(entry[0], entry[1]);
+  if (typeof raw.priority_reason !== 'string') return null;
+  if (!VALID_TRACKING_STATUSES.has(raw.status as DonationTrackingStatus)) return null;
+  if (typeof raw.short_url !== 'string') return null;
+  if (!isNonEmptyString(raw.private_contact_enc)) return null;
+  if (!Array.isArray(raw.history)) return null;
+
+  const history: InternalDonationLot['history'] = [];
+  for (const rawEntry of raw.history) {
+    const entry = parsePersistedHistoryEntry(rawEntry);
+    if (!entry) return null;
+    history.push(entry);
+  }
+
+  const firstHistoryAt = history[0]?.timestamp;
+  const lastHistoryAt = history[history.length - 1]?.timestamp;
+  const createdAt = firstValidDate(
+    raw.created_at,
+    raw.updated_at,
+    firstHistoryAt,
+    lastHistoryAt,
+    savedAt,
+  );
+  if (!createdAt) return null;
+  const updatedAt = firstValidDate(
+    raw.updated_at,
+    raw.created_at,
+    createdAt,
+    lastHistoryAt,
+    firstHistoryAt,
+    savedAt,
+  );
+  if (!updatedAt) return null;
+
+  let qrConfirmation: PersistedQrConfirmation | undefined;
+  let qrRepaired = false;
+  if (raw.qr_confirmation !== undefined && raw.qr_confirmation !== null) {
+    const parsedQr = parsePersistedQrConfirmation(raw.qr_confirmation, updatedAt);
+    if (!parsedQr) return null;
+    qrConfirmation = parsedQr.qr;
+    qrRepaired = parsedQr.repaired;
+  }
+
+  const lot: InternalDonationLot = {
+    folio: raw.folio,
+    actor_type: raw.actor_type as DonorActorType,
+    donor_name: raw.donor_name,
+    donor_public: raw.donor_public === true,
+    intent: raw.intent as DonorIntentType,
+    category: raw.category as NeedCategory,
+    item_description: raw.item_description,
+    quantity: raw.quantity,
+    origin_province: raw.origin_province,
+    target_center_slug: raw.target_center_slug,
+    target_center_name: raw.target_center_name,
+    target_province: raw.target_province,
+    priority_score: raw.priority_score,
+    priority_reason: raw.priority_reason,
+    status: raw.status as DonationTrackingStatus,
+    short_url: raw.short_url,
+    created_at: createdAt,
+    updated_at: updatedAt,
+    private_contact_enc: raw.private_contact_enc,
+    history,
+  };
+
+  const consent = parsePersistedConsent(raw.consent);
+  if (consent) lot.consent = consent;
+  if (qrConfirmation) lot.qr_confirmation = qrConfirmation;
+
+  const repaired =
+    createdAt !== raw.created_at ||
+    updatedAt !== raw.updated_at ||
+    qrRepaired;
+  return { lot, repaired };
+}
+
+function stableStringify(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => stableStringify(item)).join(',')}]`;
+  }
+  if (isPlainObject(value)) {
+    return `{${Object.keys(value)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${stableStringify(value[key])}`)
+      .join(',')}}`;
+  }
+  const serialized = JSON.stringify(value);
+  return serialized === undefined ? 'null' : serialized;
+}
+
+function lotFingerprint(lot: InternalDonationLot): string {
+  return stableStringify({ ...lot, folio: lot.folio.trim().toUpperCase() });
+}
+
+function nextUniqueFolio(base: string, reserved: Set<string>): string {
+  let suffix = 2;
+  while (reserved.has(`${base}-${suffix}`)) suffix += 1;
+  return `${base}-${suffix}`;
+}
+
+function hydrateDonationsState(): void {
+  const saved = loadPersisted<unknown>('donations');
+  if (!isPlainObject(saved)) {
+    flushDiscarded('donations');
+    logHydrationSummary({ store: 'donations', kept: 0, discarded: 0 });
+    return;
+  }
+
+  const savedAt = getLoadedSnapshotSavedAt('donations');
+  const reservedFolios = new Set<string>();
+  if (Array.isArray(saved.lots)) {
+    for (const rawLot of saved.lots) {
+      if (isPlainObject(rawLot) && isNonEmptyString(rawLot.folio)) {
+        reservedFolios.add(rawLot.folio.trim().toUpperCase());
       }
     }
   }
+
+  const lotsByFolio = new Map<string, InternalDonationLot>();
+  const lotsByOriginalFolio = new Map<string, InternalDonationLot[]>();
+  const remaps: Array<{ from: string; to: string }> = [];
+  const reasons: Record<string, number> = {};
+  const countReason = (reason: string): void => {
+    reasons[reason] = (reasons[reason] ?? 0) + 1;
+  };
+  let discarded = 0;
+  let repaired = 0;
+
+  if (Array.isArray(saved.lots)) {
+    for (const rawLot of saved.lots) {
+      const parsed = parsePersistedDonationLot(rawLot, savedAt);
+      if (!parsed) {
+        recordDiscarded('donations', rawLot, 'invalido');
+        discarded += 1;
+        countReason('invalido');
+        continue;
+      }
+      const lot = parsed.lot;
+      if (parsed.repaired) {
+        repaired += 1;
+        countReason('fecha_reparada');
+      }
+      const key = lot.folio.trim().toUpperCase();
+      if (!key) {
+        recordDiscarded('donations', rawLot, 'folio_invalido');
+        discarded += 1;
+        countReason('folio_invalido');
+        continue;
+      }
+
+      const existing = lotsByFolio.get(key);
+      if (!existing) {
+        lotsByFolio.set(key, lot);
+        lotsByOriginalFolio.set(key, [lot]);
+        lotsStore.push(lot);
+        continue;
+      }
+
+      if (lotFingerprint(existing) === lotFingerprint(lot)) {
+        recordDiscarded('donations', rawLot, 'duplicado_identico');
+        discarded += 1;
+        countReason('duplicado_identico');
+        continue;
+      }
+
+      const newFolio = nextUniqueFolio(key, reservedFolios);
+      reservedFolios.add(newFolio);
+      lot.folio = newFolio;
+      remaps.push({ from: key, to: newFolio });
+      repaired += 1;
+      countReason('folio_reasignado');
+      lotsByFolio.set(newFolio, lot);
+      const group = lotsByOriginalFolio.get(key) ?? [existing];
+      group.push(lot);
+      lotsByOriginalFolio.set(key, group);
+      lotsStore.push(lot);
+    }
+  }
+
+  if (Array.isArray(saved.qr_idempotency)) {
+    for (const entry of saved.qr_idempotency) {
+      if (!Array.isArray(entry) || entry.length !== 2) continue;
+      const [rawKey, rawFolio] = entry;
+      if (!isNonEmptyString(rawKey) || !isNonEmptyString(rawFolio)) continue;
+      if (qrIdempotencyMap.has(rawKey)) continue;
+      const cleanFolio = rawFolio.trim().toUpperCase();
+      const exact = lotsByFolio.get(cleanFolio);
+      const candidates = lotsByOriginalFolio.get(cleanFolio) ?? (exact ? [exact] : []);
+      // Una clave que apunta a un lote inexistente o sin recepción confirmada
+      // permitiría deduplicar una operación que nunca se completó. Si el folio
+      // duplicado se reasignó, se usa el lote que sí tiene confirmación QR.
+      const lot = candidates.find((candidate) => candidate.qr_confirmation);
+      if (!lot || !lot.qr_confirmation) continue;
+      qrIdempotencyMap.set(rawKey, lot.folio);
+    }
+  }
+
+  if (remaps.length > 0) {
+    console.warn(
+      `[persistencia] donations: folios reasignados: ${remaps
+        .map((remap) => `${remap.from} -> ${remap.to}`)
+        .join(', ')}.`,
+    );
+  }
+  flushDiscarded('donations');
+  logHydrationSummary({
+    store: 'donations',
+    kept: lotsStore.length,
+    discarded,
+    repaired,
+    reasons: Object.keys(reasons).length > 0 ? reasons : undefined,
+  });
 }
+
+hydrateDonationsState();
 
 export function confirmDonationByQr(input: {
   folio: string;

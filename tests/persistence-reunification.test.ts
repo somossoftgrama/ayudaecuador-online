@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { jsonFetch, startTestServer, teamHeaders, type StartedServer } from './helpers.ts';
+import { releasePersistenceLocks } from '../server/persistence.ts';
 
 test('persiste casos, claims, matches, auditoría y contadores de reunificación al reiniciar', { timeout: 90000 }, async () => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ayudaec-persist-reu-'));
@@ -149,6 +150,10 @@ test('persiste casos, claims, matches, auditoría y contadores de reunificación
       ai_rationale: 'Prueba de persistencia de coincidencia sugerida.',
     });
     assert.ok(match.id, 'el match debe tener id');
+
+    // El proceso padre escribió en el snapshot con el store directo y conserva
+    // el lock de escritor único. Se libera antes de arrancar el servidor hijo.
+    releasePersistenceLocks();
 
     // 7. Reiniciar el servidor con el mismo directorio de persistencia.
     server = await startTestServer(env);

@@ -1,6 +1,15 @@
 import crypto from 'node:crypto';
 import { EL_NINO_2026_RECORDS } from './elNino2026Seed.ts';
-import { loadPersisted, mergeSavedWithSeeds, refreshUntouched, savePersisted } from './persistence.ts';
+import {
+  firstValidDate,
+  flushDiscarded,
+  loadPersisted,
+  logHydrationSummary,
+  mergeSavedWithSeeds,
+  recordDiscarded,
+  refreshUntouched,
+  savePersisted,
+} from './persistence.ts';
 
 export type InfraCategory =
   | 'dano_estructural'
@@ -72,6 +81,240 @@ export function isValidInfraStatus(raw: unknown): raw is InfraStatus {
   return VALID_STATUS.has(String(raw || '') as InfraStatus);
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+const INFRA_STORE_NAME = 'infrastructure';
+const DEFAULT_URGENCY: InfraUrgency = 'alta';
+const DEFAULT_STATUS: InfraStatus = 'reportado';
+const DEFAULT_SOURCE_MODE: InfrastructureReport['source_mode'] = 'online';
+const DEFAULT_PROVINCE = 'No especificada';
+const EVIDENCE_SHA256_RE = /^[a-f0-9]{16,64}$/i;
+
+const INFRA_TEXT_LIMITS = {
+  title: 140,
+  description: 1000,
+  province: 80,
+  canton: 80,
+  location_note: 400,
+  address_reference: 240,
+  source_uri: 400,
+  evidence_url: 400,
+  assigned_entity: 120,
+  idempotency_key: 120,
+  actor_role: 80,
+  note: 500,
+} as const;
+
+type SanitizedInfrastructure =
+  | { ok: true; record: InfrastructureReport; repaired: boolean }
+  | { ok: false; reason: string };
+
+function truncateText(value: string, max: number): string {
+  return value.length > max ? value.slice(0, max) : value;
+}
+
+function cleanRequiredText(
+  value: unknown,
+  max: number,
+  fallback: string
+): { value: string; changed: boolean } {
+  if (typeof value !== 'string') return { value: fallback, changed: true };
+  const trimmed = value.trim();
+  const result = truncateText(trimmed || fallback, max);
+  return { value: result, changed: result !== value };
+}
+
+function cleanOptionalText(value: unknown, max: number): { value: string | null; changed: boolean } {
+  if (value === undefined || value === null) return { value: null, changed: false };
+  if (typeof value !== 'string') return { value: null, changed: true };
+  const trimmed = value.trim();
+  const result = trimmed ? truncateText(trimmed, max) : null;
+  return { value: result, changed: result !== value };
+}
+
+/** Acepta números y textos numéricos; cualquier otra cosa deja el reporte sin ubicación válida. */
+function parseCoordinate(value: unknown, limit: number): number | null {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) && Math.abs(value) <= limit ? value : null;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) && Math.abs(parsed) <= limit ? parsed : null;
+  }
+  return null;
+}
+
+function infraCategoryLabel(category: InfraCategory): string {
+  return INFRA_CATEGORIES.find((item) => item.id === category)?.label || 'Reporte de infraestructura';
+}
+
+/**
+ * Repara un reporte guardado en lugar de descartarlo. Solo se rechaza lo que no
+ * se puede reconstruir sin inventar datos: identidad, categoría o ubicación esencial.
+ * Los campos secundarios (fechas, historial, hash de evidencia, textos opcionales,
+ * urgencia, estado y modo de origen) se normalizan con valores por defecto.
+ */
+function sanitizeInfrastructureReport(raw: unknown): SanitizedInfrastructure {
+  if (!isPlainObject(raw)) return { ok: false, reason: 'forma_invalida' };
+  let repaired = false;
+
+  const id = typeof raw.id === 'string' ? raw.id.trim() : '';
+  const folio = typeof raw.folio === 'string' ? raw.folio.trim() : '';
+  if (!id || !folio) return { ok: false, reason: 'identidad_invalida' };
+  if (id !== raw.id || folio !== raw.folio) repaired = true;
+
+  const rawCategory = typeof raw.category === 'string' ? raw.category.trim() : '';
+  if (!VALID_CATS.has(rawCategory as InfraCategory)) {
+    return { ok: false, reason: 'categoria_invalida' };
+  }
+  const category = rawCategory as InfraCategory;
+  if (category !== raw.category) repaired = true;
+
+  const latitude = parseCoordinate(raw.latitude, 90);
+  const longitude = parseCoordinate(raw.longitude, 180);
+  if (latitude === null || longitude === null) return { ok: false, reason: 'ubicacion_invalida' };
+  if (latitude !== raw.latitude || longitude !== raw.longitude) repaired = true;
+
+  const rawUrgency = typeof raw.urgency === 'string' ? raw.urgency.trim() : '';
+  const urgency = VALID_URG.has(rawUrgency as InfraUrgency)
+    ? (rawUrgency as InfraUrgency)
+    : DEFAULT_URGENCY;
+  if (urgency !== raw.urgency) repaired = true;
+
+  const rawStatus = typeof raw.status === 'string' ? raw.status.trim() : '';
+  const status = VALID_STATUS.has(rawStatus as InfraStatus)
+    ? (rawStatus as InfraStatus)
+    : DEFAULT_STATUS;
+  if (status !== raw.status) repaired = true;
+
+  const rawSourceMode = typeof raw.source_mode === 'string' ? raw.source_mode.trim() : '';
+  const sourceMode =
+    rawSourceMode === 'online' || rawSourceMode === 'offline_sync'
+      ? rawSourceMode
+      : DEFAULT_SOURCE_MODE;
+  if (sourceMode !== raw.source_mode) repaired = true;
+
+  const title = cleanRequiredText(raw.title, INFRA_TEXT_LIMITS.title, infraCategoryLabel(category));
+  const description = cleanRequiredText(raw.description, INFRA_TEXT_LIMITS.description, '');
+  const province = cleanRequiredText(raw.province, INFRA_TEXT_LIMITS.province, DEFAULT_PROVINCE);
+  const canton = cleanRequiredText(raw.canton, INFRA_TEXT_LIMITS.canton, province.value);
+  if (title.changed || description.changed || province.changed || canton.changed) repaired = true;
+
+  const idempotencyKey = cleanOptionalText(raw.idempotency_key, INFRA_TEXT_LIMITS.idempotency_key);
+  const locationNote = cleanOptionalText(raw.location_note, INFRA_TEXT_LIMITS.location_note);
+  const addressReference = cleanOptionalText(raw.address_reference, INFRA_TEXT_LIMITS.address_reference);
+  const sourceUri = cleanOptionalText(raw.source_uri, INFRA_TEXT_LIMITS.source_uri);
+  const evidenceUrl = cleanOptionalText(raw.evidence_url, INFRA_TEXT_LIMITS.evidence_url);
+  const assignedEntity = cleanOptionalText(raw.assigned_entity, INFRA_TEXT_LIMITS.assigned_entity);
+  if (
+    idempotencyKey.changed ||
+    locationNote.changed ||
+    addressReference.changed ||
+    sourceUri.changed ||
+    evidenceUrl.changed ||
+    assignedEntity.changed
+  ) {
+    repaired = true;
+  }
+
+  let evidenceSha256: string | null = null;
+  if (typeof raw.evidence_sha256 === 'string') {
+    const trimmed = raw.evidence_sha256.trim();
+    if (EVIDENCE_SHA256_RE.test(trimmed)) evidenceSha256 = trimmed.toLowerCase();
+  }
+  const rawSha = typeof raw.evidence_sha256 === 'string' ? raw.evidence_sha256 : null;
+  if (evidenceSha256 !== rawSha) repaired = true;
+
+  const rawHistory = Array.isArray(raw.history) ? raw.history : [];
+  if (!Array.isArray(raw.history)) repaired = true;
+  const validHistoryDates = rawHistory
+    .filter(isPlainObject)
+    .map((event) => firstValidDate(event.timestamp))
+    .filter((value): value is string => value !== null);
+
+  const nowIso = new Date().toISOString();
+  const createdAt =
+    firstValidDate(raw.created_at, raw.updated_at, validHistoryDates[0], validHistoryDates.at(-1)) ??
+    nowIso;
+  const updatedAt =
+    firstValidDate(raw.updated_at, raw.created_at, validHistoryDates.at(-1), createdAt) ?? createdAt;
+  if (createdAt !== raw.created_at || updatedAt !== raw.updated_at) repaired = true;
+
+  const history: InfraHistoryEvent[] = [];
+  for (const event of rawHistory) {
+    if (!isPlainObject(event)) {
+      repaired = true;
+      continue;
+    }
+    const eventStatusRaw = typeof event.status === 'string' ? event.status.trim() : '';
+    if (!VALID_STATUS.has(eventStatusRaw as InfraStatus)) {
+      repaired = true;
+      continue;
+    }
+    const eventStatus = eventStatusRaw as InfraStatus;
+    const timestamp = firstValidDate(event.timestamp, updatedAt, createdAt) ?? updatedAt;
+    const actorRole = cleanRequiredText(event.actor_role, INFRA_TEXT_LIMITS.actor_role, 'sistema');
+    const note = cleanRequiredText(event.note, INFRA_TEXT_LIMITS.note, '');
+    if (
+      eventStatus !== event.status ||
+      timestamp !== event.timestamp ||
+      actorRole.changed ||
+      note.changed
+    ) {
+      repaired = true;
+    }
+    history.push({
+      status: eventStatus,
+      timestamp,
+      actor_role: actorRole.value,
+      note: note.value,
+    });
+  }
+  if (history.length === 0) {
+    repaired = true;
+    history.push({
+      status,
+      timestamp: updatedAt,
+      actor_role: 'hidratacion',
+      note: 'Historial reconstruido al hidratar el reporte.',
+    });
+  }
+
+  const record: InfrastructureReport = {
+    id,
+    folio,
+    idempotency_key: idempotencyKey.value,
+    category,
+    title: title.value,
+    description: description.value,
+    urgency,
+    province: province.value,
+    canton: canton.value,
+    latitude,
+    longitude,
+    evidence_url: evidenceUrl.value,
+    evidence_sha256: evidenceSha256,
+    status,
+    assigned_entity: assignedEntity.value,
+    source_mode: sourceMode,
+    created_at: createdAt,
+    updated_at: updatedAt,
+    history,
+  };
+  if (locationNote.value !== null) record.location_note = locationNote.value;
+  if (addressReference.value !== null || raw.address_reference !== undefined) {
+    record.address_reference = addressReference.value;
+  }
+  if (sourceUri.value !== null || raw.source_uri !== undefined) {
+    record.source_uri = sourceUri.value;
+  }
+  return { ok: true, record, repaired };
+}
+
 function seedElNinoRoads(): InfrastructureReport[] {
   const byId = new Map(EL_NINO_2026_RECORDS.map((r) => [r.id, r]));
   const defs: Array<{
@@ -141,18 +384,59 @@ function seedElNinoRoads(): InfrastructureReport[] {
 const infraStore: InfrastructureReport[] = seedElNinoRoads();
 
 function persistInfrastructureState(): void {
-  savePersisted<InfrastructureReport[]>('infrastructure', infraStore);
+  savePersisted<InfrastructureReport[]>(INFRA_STORE_NAME, infraStore);
 }
 
-const savedInfrastructure = loadPersisted<InfrastructureReport[]>('infrastructure');
-if (Array.isArray(savedInfrastructure) && savedInfrastructure.length > 0) {
-  const validSaved = savedInfrastructure.filter((item) => item && typeof item.id === 'string');
-  // La ubicación de los datos base sale del código: así una corrección llega aunque ya estén guardados.
+const savedInfrastructure = loadPersisted<unknown>(INFRA_STORE_NAME);
+if (Array.isArray(savedInfrastructure)) {
   const seeds = new Map(infraStore.map((item) => [item.id, item]));
-  const located = refreshUntouched(infraStore, validSaved).map((item) => {
+  const seenIds = new Set<string>();
+  const accepted: InfrastructureReport[] = [];
+  const reasons: Record<string, number> = {};
+  let discarded = 0;
+  let repairedCount = 0;
+
+  const discard = (raw: unknown, reason: string): void => {
+    discarded += 1;
+    reasons[reason] = (reasons[reason] ?? 0) + 1;
+    recordDiscarded(INFRA_STORE_NAME, raw, reason);
+  };
+
+  for (const raw of savedInfrastructure) {
+    const result = sanitizeInfrastructureReport(raw);
+    if (!result.ok) {
+      discard(raw, result.reason);
+      continue;
+    }
+    const item = result.record;
+    // El id es la única identidad: un folio repetido con otro id conserva ambos reportes.
+    if (seenIds.has(item.id)) {
+      discard(raw, 'id_duplicado');
+      continue;
+    }
+    seenIds.add(item.id);
+    if (result.repaired) repairedCount += 1;
+    accepted.push(item);
+  }
+
+  // Los datos base que nadie tocó se actualizan desde el código; la ubicación de los seeds también.
+  const located = refreshUntouched(infraStore, accepted).map((item) => {
     const seed = seeds.get(item.id);
-    return seed ? { ...item, latitude: seed.latitude, longitude: seed.longitude, location_note: seed.location_note } : item;
+    return seed
+      ? { ...item, latitude: seed.latitude, longitude: seed.longitude, location_note: seed.location_note }
+      : item;
   });
+
+  // Lo descartado se archiva antes de que cualquier guardado posterior pueda sobrescribir la instantánea.
+  flushDiscarded(INFRA_STORE_NAME);
+  logHydrationSummary({
+    store: INFRA_STORE_NAME,
+    kept: located.length,
+    discarded,
+    repaired: repairedCount,
+    reasons: discarded > 0 ? reasons : undefined,
+  });
+
   const merged = mergeSavedWithSeeds(infraStore, located);
   infraStore.splice(0, infraStore.length, ...merged);
 }
@@ -200,7 +484,7 @@ export function createInfrastructureReport(input: {
   const now = new Date().toISOString();
   const folio = `INF-EC-${new Date().getFullYear()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
   const cleanHash =
-    input.evidence_sha256 && /^[a-f0-9]{16,64}$/i.test(input.evidence_sha256.trim())
+    input.evidence_sha256 && EVIDENCE_SHA256_RE.test(input.evidence_sha256.trim())
       ? input.evidence_sha256.trim().toLowerCase()
       : null;
 

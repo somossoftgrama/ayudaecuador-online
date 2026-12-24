@@ -4,7 +4,15 @@ import path from 'node:path';
 import { ASAMBLEA_OFFICIAL_URL, ASAMBLEA_POSTER_ASSET } from '../src/data/officialAsambleaCenters.ts';
 import { MTDH_2026_PDF_URL } from '../src/data/officialMtdhCenters.ts';
 import { getOrCreateShortLink, revokeShortLink, restoreShortLink } from './shortLinksStore.ts';
-import { loadPersisted, savePersisted } from './persistence.ts';
+import {
+  firstValidDate,
+  flushDiscarded,
+  getLoadedSnapshotSavedAt,
+  loadPersisted,
+  logHydrationSummary,
+  recordDiscarded,
+  savePersisted,
+} from './persistence.ts';
 
 export type TrustTier = 1 | 2 | 3 | 4;
 export type SourceOriginKind =
@@ -129,28 +137,339 @@ function persistSourcesState(): void {
   });
 }
 
-function isPersistedSourceRecord(item: unknown): item is SourceRecord {
-  if (!item || typeof item !== 'object') return false;
-  const candidate = item as Partial<SourceRecord>;
-  return (
-    typeof candidate.id === 'string' &&
-    typeof candidate.code === 'string' &&
-    Array.isArray(candidate.audit_history) &&
-    Array.isArray(candidate.redacted_flags)
-  );
+const SOURCE_ORIGIN_KINDS: ReadonlySet<string> = new Set<SourceOriginKind>([
+  'pdf_oficial',
+  'imagen_oficial',
+  'collage_no_verificado',
+  'post_x',
+  'rss_oficial',
+  'medio_privado',
+]);
+const SOURCE_VERIFICATION_STATUSES: ReadonlySet<string> = new Set<SourceVerificationStatus>([
+  'verificada',
+  'cuarentena_no_verificada',
+  'duplicado_posible',
+  'revocada',
+]);
+const SOURCE_PREV_STATUSES: ReadonlySet<string> = new Set<SourceVerificationStatus | 'nuevo'>([
+  'nuevo',
+  'verificada',
+  'cuarentena_no_verificada',
+  'duplicado_posible',
+  'revocada',
+]);
+const SOURCE_PRIORITY_FLAGS: ReadonlySet<string> = new Set<SourceRecord['priority_flag']>([
+  'normal',
+  'alta',
+  'critica_salud_vial',
+]);
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
 }
 
-// Hidratación al cargar el módulo: si hay un snapshot válido, el registro
-// guardado es la fuente de verdad y no se vuelven a ejecutar los seeds.
-// Así se evitan duplicados, se conservan las revisiones y no se repiten los
-// efectos secundarios de los seeds sobre shortLinksStore.
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function trimmedNonEmpty(value: unknown): string | null {
+  return isNonEmptyString(value) ? value.trim() : null;
+}
+
+function normalizeNullableText(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function deriveShortCode(code: string): string {
+  const slug = code
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-_]/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 44);
+  return `src-${slug}`;
+}
+
+interface HydratedSourceOutcome {
+  record: SourceRecord | null;
+  reason?: string;
+  repaired: boolean;
+}
+
+/**
+ * Convierte un registro persistido en SourceRecord. Los campos secundarios
+ * (peso, banderas, roles opcionales, enlaces y fechas) se reparan; solo se
+ * rechaza lo que no permite reconstruir una fuente íntegra.
+ */
+function hydratePersistedSourceRecord(
+  raw: unknown,
+  snapshotSavedAt: string | null
+): HydratedSourceOutcome {
+  if (!isPlainObject(raw)) {
+    return { record: null, reason: 'no_es_objeto', repaired: false };
+  }
+
+  const id = trimmedNonEmpty(raw.id);
+  if (!id) return { record: null, reason: 'id_invalido', repaired: false };
+  const code = trimmedNonEmpty(raw.code);
+  if (!code) return { record: null, reason: 'code_invalido', repaired: false };
+  const title = trimmedNonEmpty(raw.title);
+  if (!title) return { record: null, reason: 'titulo_invalido', repaired: false };
+  const issuerName = trimmedNonEmpty(raw.issuer_name);
+  if (!issuerName) return { record: null, reason: 'emisor_invalido', repaired: false };
+
+  if (
+    typeof raw.trust_tier !== 'number' ||
+    !Number.isInteger(raw.trust_tier) ||
+    raw.trust_tier < 1 ||
+    raw.trust_tier > 4
+  ) {
+    return { record: null, reason: 'trust_tier_invalido', repaired: false };
+  }
+  const trustTier = raw.trust_tier as TrustTier;
+
+  if (typeof raw.origin_kind !== 'string' || !SOURCE_ORIGIN_KINDS.has(raw.origin_kind)) {
+    return { record: null, reason: 'origin_kind_invalido', repaired: false };
+  }
+  if (
+    typeof raw.verification_status !== 'string' ||
+    !SOURCE_VERIFICATION_STATUSES.has(raw.verification_status)
+  ) {
+    return { record: null, reason: 'verification_status_invalido', repaired: false };
+  }
+
+  const province = trimmedNonEmpty(raw.province);
+  if (!province) return { record: null, reason: 'provincia_invalida', repaired: false };
+  const canton = trimmedNonEmpty(raw.canton);
+  if (!canton) return { record: null, reason: 'canton_invalido', repaired: false };
+  const addressSummary = trimmedNonEmpty(raw.address_summary);
+  if (!addressSummary) return { record: null, reason: 'direccion_invalida', repaired: false };
+  const itemsSummary = trimmedNonEmpty(raw.items_summary);
+  if (!itemsSummary) return { record: null, reason: 'items_invalidos', repaired: false };
+
+  if (
+    !isNonEmptyString(raw.evidence_sha256) ||
+    !/^[0-9a-f]{64}$/.test(raw.evidence_sha256)
+  ) {
+    return { record: null, reason: 'hash_invalido', repaired: false };
+  }
+
+  if (!Array.isArray(raw.audit_history) || raw.audit_history.length === 0) {
+    return { record: null, reason: 'auditoria_invalida', repaired: false };
+  }
+  const rawAudit = raw.audit_history as unknown[];
+  const auditDateCandidates = rawAudit.map((entry) =>
+    isPlainObject(entry) ? entry.timestamp : null
+  );
+
+  let repaired = false;
+
+  const fallbackDate = firstValidDate(
+    raw.created_at,
+    raw.updated_at,
+    ...auditDateCandidates,
+    snapshotSavedAt,
+    new Date().toISOString()
+  ) as string;
+  const createdAt = firstValidDate(raw.created_at, fallbackDate) as string;
+  const updatedAt = firstValidDate(
+    raw.updated_at,
+    createdAt,
+    ...auditDateCandidates,
+    snapshotSavedAt
+  ) as string;
+  if (raw.created_at !== createdAt) repaired = true;
+  if (raw.updated_at !== updatedAt) repaired = true;
+
+  const auditHistory: SourceAuditEntry[] = [];
+  for (const item of rawAudit) {
+    if (!isPlainObject(item)) {
+      return { record: null, reason: 'auditoria_invalida', repaired: false };
+    }
+    const actorRole = trimmedNonEmpty(item.actor_role);
+    const prevStatus = item.prev_status;
+    const nextStatus = item.next_status;
+    const auditReason = trimmedNonEmpty(item.reason);
+    if (
+      !actorRole ||
+      typeof prevStatus !== 'string' ||
+      !SOURCE_PREV_STATUSES.has(prevStatus) ||
+      typeof nextStatus !== 'string' ||
+      !SOURCE_VERIFICATION_STATUSES.has(nextStatus) ||
+      !auditReason
+    ) {
+      return { record: null, reason: 'auditoria_invalida', repaired: false };
+    }
+    const timestamp = firstValidDate(
+      item.timestamp,
+      createdAt,
+      updatedAt,
+      snapshotSavedAt,
+      new Date().toISOString()
+    ) as string;
+    if (item.timestamp !== timestamp) repaired = true;
+    auditHistory.push({
+      timestamp,
+      actor_role: actorRole,
+      prev_status: prevStatus as SourceAuditEntry['prev_status'],
+      next_status: nextStatus as SourceAuditEntry['next_status'],
+      reason: auditReason,
+    });
+  }
+
+  let redactedFlags: string[] = [];
+  if (raw.redacted_flags === undefined) {
+    repaired = true;
+  } else if (!Array.isArray(raw.redacted_flags)) {
+    return { record: null, reason: 'flags_invalidos', repaired: false };
+  } else {
+    for (const flag of raw.redacted_flags) {
+      if (isNonEmptyString(flag)) redactedFlags.push(flag);
+      else repaired = true;
+    }
+  }
+
+  const weightRaw = raw.trust_weight;
+  const weightValid =
+    typeof weightRaw === 'number' &&
+    Number.isFinite(weightRaw) &&
+    weightRaw >= 0 &&
+    weightRaw <= 100;
+  const trustWeight = weightValid ? weightRaw : TIER_WEIGHTS[trustTier];
+  if (!weightValid) repaired = true;
+
+  const priorityRaw = raw.priority_flag;
+  const priorityValid =
+    typeof priorityRaw === 'string' && SOURCE_PRIORITY_FLAGS.has(priorityRaw);
+  const priorityFlag = (priorityValid ? priorityRaw : 'normal') as SourceRecord['priority_flag'];
+  if (!priorityValid) repaired = true;
+
+  const submittedByRole = trimmedNonEmpty(raw.submitted_by_role) ?? 'reporter';
+  if (submittedByRole !== raw.submitted_by_role) repaired = true;
+
+  const sourceUrl = normalizeNullableText(raw.source_url);
+  if ((raw.source_url ?? null) !== sourceUrl) repaired = true;
+  const mediaRef = normalizeNullableText(raw.media_ref);
+  if ((raw.media_ref ?? null) !== mediaRef) repaired = true;
+  const duplicateOfCode = normalizeNullableText(raw.duplicate_of_code);
+  if ((raw.duplicate_of_code ?? null) !== duplicateOfCode) repaired = true;
+  const verifiedByRole = normalizeNullableText(raw.verified_by_role);
+  if ((raw.verified_by_role ?? null) !== verifiedByRole) repaired = true;
+
+  const persistedShortCode = trimmedNonEmpty(raw.short_code);
+  const shortCode = persistedShortCode ?? deriveShortCode(code);
+  if (shortCode !== raw.short_code) repaired = true;
+
+  return {
+    record: {
+      id,
+      code,
+      title,
+      issuer_name: issuerName,
+      trust_tier: trustTier,
+      trust_weight: trustWeight,
+      origin_kind: raw.origin_kind as SourceOriginKind,
+      verification_status: raw.verification_status as SourceVerificationStatus,
+      province,
+      canton,
+      address_summary: addressSummary,
+      items_summary: itemsSummary,
+      source_url: sourceUrl,
+      media_ref: mediaRef,
+      evidence_sha256: raw.evidence_sha256 as string,
+      redacted_flags: redactedFlags,
+      duplicate_of_code: duplicateOfCode,
+      priority_flag: priorityFlag,
+      submitted_by_role: submittedByRole,
+      verified_by_role: verifiedByRole,
+      short_code: shortCode,
+      created_at: createdAt,
+      updated_at: updatedAt,
+      audit_history: auditHistory,
+    },
+    repaired,
+  };
+}
+
+interface HydratedSourcesResult {
+  records: SourceRecord[];
+  kept: number;
+  discarded: number;
+  repaired: number;
+  reasons: Record<string, number>;
+}
+
+function hydratePersistedSourceRecords(
+  raw: unknown[],
+  snapshotSavedAt: string | null
+): HydratedSourcesResult {
+  // Solo se deduplica por id: dos fuentes válidas pueden compartir código.
+  const seenIds = new Set<string>();
+  const records: SourceRecord[] = [];
+  const reasons: Record<string, number> = {};
+  let discarded = 0;
+  let repairedCount = 0;
+
+  for (const item of raw) {
+    const outcome = hydratePersistedSourceRecord(item, snapshotSavedAt);
+    if (!outcome.record) {
+      const reason = outcome.reason || 'invalido';
+      recordDiscarded('sources', item, reason);
+      reasons[reason] = (reasons[reason] ?? 0) + 1;
+      discarded += 1;
+      continue;
+    }
+    const idKey = outcome.record.id.toLowerCase();
+    if (seenIds.has(idKey)) {
+      recordDiscarded('sources', item, 'id_duplicado');
+      reasons.id_duplicado = (reasons.id_duplicado ?? 0) + 1;
+      discarded += 1;
+      continue;
+    }
+    seenIds.add(idKey);
+    records.push(outcome.record);
+    if (outcome.repaired) repairedCount += 1;
+  }
+
+  return {
+    records,
+    kept: records.length,
+    discarded,
+    repaired: repairedCount,
+    reasons,
+  };
+}
+
+// Hidratación al cargar el módulo: si hay un snapshot con al menos un registro
+// completo y válido, el registro guardado es la fuente de verdad y no se
+// vuelven a ejecutar los seeds. Se reparan los campos secundarios que se
+// pueden reconstruir, se conservan los códigos repetidos con distinto id y
+// solo lo irreparable se descarta y se archiva antes de continuar.
 const savedSourcesState = loadPersisted<SourcesPersistedState>('sources');
-if (savedSourcesState && Array.isArray(savedSourcesState.sources)) {
-  const validSaved = savedSourcesState.sources.filter(isPersistedSourceRecord);
-  if (validSaved.length > 0 || savedSourcesState.initialized === true) {
-    sourcesStore.splice(0, sourcesStore.length, ...validSaved);
+if (
+  savedSourcesState &&
+  typeof savedSourcesState === 'object' &&
+  Array.isArray(savedSourcesState.sources)
+) {
+  const hydrated = hydratePersistedSourceRecords(
+    savedSourcesState.sources,
+    getLoadedSnapshotSavedAt('sources')
+  );
+  if (hydrated.records.length > 0) {
+    sourcesStore.splice(0, sourcesStore.length, ...hydrated.records);
     initialized = true;
   }
+  flushDiscarded('sources');
+  logHydrationSummary({
+    store: 'sources',
+    kept: hydrated.kept,
+    discarded: hydrated.discarded,
+    repaired: hydrated.repaired,
+    reasons: hydrated.reasons,
+  });
 }
 
 function registerSeedSource(input: Omit<SourceRecord, 'trust_weight' | 'short_code' | 'audit_history' | 'created_at' | 'updated_at'>): void {

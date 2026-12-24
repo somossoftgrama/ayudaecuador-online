@@ -75,6 +75,15 @@ Las variables se quedan en Easypanel; GitHub solo guarda la URL de despliegue.
 
 Con Easypanel la vuelta atrás es manual, desde su panel.
 
+#### Escritor único y despliegues solapados en Easypanel
+
+La persistencia usa un lock de escritor único sobre `PERSISTENCE_DIR`. Easypanel puede arrancar la instancia nueva antes de detener la anterior. Si ambas comparten el mismo volumen, la nueva falla al arrancar porque el lock sigue tomado. Para que el despliegue funcione:
+
+- Desactiva el despliegue sin corte y detén primero la instancia anterior; luego arranca la nueva, o
+- Usa un almacén compartido que admita varios escritores, como una base de datos. Los snapshots JSON actuales no lo admiten.
+
+No acortes `PERSISTENCE_LOCK_TTL_MS` ni `PERSISTENCE_LOCK_HEARTBEAT_MS` para acelerar la recuperación: el TTL debe seguir siendo al menos el doble del latido. Si un proceso muere sin liberar el lock, espera a que caduque (20 s con los valores por defecto) antes de arrancar otro.
+
 ## Proteger `main` (lo hace el dueño, una vez)
 
 Sin esto, las revisiones avisan pero no impiden fusionar. Además, quien pueda subir a `main` puede publicar en el sitio y usar los secretos.

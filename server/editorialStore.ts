@@ -12,7 +12,17 @@ import type {
   NeedCategory,
   RegisteredEmergency,
 } from '../src/types/sitedeck.ts';
-import { loadPersisted, mergeSavedWithSeeds, refreshUntouched, savePersisted } from './persistence.ts';
+import {
+  firstValidDate,
+  flushDiscarded,
+  getLoadedSnapshotSavedAt,
+  loadPersisted,
+  logHydrationSummary,
+  mergeSavedWithSeeds,
+  recordDiscarded,
+  refreshUntouched,
+  savePersisted,
+} from './persistence.ts';
 
 const VALID_EMERGENCY_TYPES = new Set<EmergencyTypeId>([
   'inundaciones',
@@ -49,6 +59,12 @@ const VALID_VERDICTS = new Set<FactCheckVerdict>([
   'parcialmente_cierto',
   'fuera_de_contexto',
   'falso_manipulado',
+]);
+
+const VALID_AI_RISK_SIGNALS = new Set<FactCheckAiAnalysis['risk_signal']>([
+  'bajo',
+  'medio',
+  'alto',
 ]);
 
 const VALID_NEED_CATEGORIES = new Set<NeedCategory>([
@@ -199,21 +215,403 @@ function persistEditorialState(): void {
   });
 }
 
+function isPlainRecord(raw: unknown): raw is Record<string, unknown> {
+  return typeof raw === 'object' && raw !== null && !Array.isArray(raw);
+}
+
+function isStringValue(raw: unknown): raw is string {
+  return typeof raw === 'string';
+}
+
+function isNonEmptyString(raw: unknown): raw is string {
+  return typeof raw === 'string' && raw.trim().length > 0;
+}
+
+function isValidDateString(raw: unknown): raw is string {
+  return (
+    typeof raw === 'string' &&
+    raw.trim().length > 0 &&
+    !Number.isNaN(Date.parse(raw))
+  );
+}
+
+function isStringArray(raw: unknown): raw is string[] {
+  return Array.isArray(raw) && raw.every((item) => typeof item === 'string');
+}
+
+type RepairResult<T> =
+  | { ok: true; value: T; repaired: boolean }
+  | { ok: false; reason: string };
+
+function resolveDate(
+  primary: unknown,
+  candidates: unknown[],
+  fallbackIso: string
+): { value: string; repaired: boolean } {
+  const value = firstValidDate(primary, ...candidates) ?? fallbackIso;
+  return { value, repaired: value !== primary };
+}
+
+function repairNullableString(raw: unknown): { value: string | null; repaired: boolean } {
+  if (typeof raw === 'string' || raw === null) return { value: raw, repaired: false };
+  return { value: null, repaired: true };
+}
+
+function repairSourceList(
+  raw: unknown,
+  fallbackDates: unknown[],
+  fallbackIso: string
+): { ok: true; value: EmergencySourceRef[]; repaired: boolean } | { ok: false; reason: string } {
+  if (!Array.isArray(raw)) return { ok: false, reason: 'sources_invalido' };
+  const sources: EmergencySourceRef[] = [];
+  let repaired = false;
+  for (const item of raw) {
+    if (!isPlainRecord(item) || !isNonEmptyString(item.label) || !isNonEmptyString(item.url)) {
+      return { ok: false, reason: 'source_invalido' };
+    }
+    const addedAt = resolveDate(item.added_at, fallbackDates, fallbackIso);
+    if (addedAt.repaired) repaired = true;
+    sources.push({ label: item.label, url: item.url, added_at: addedAt.value });
+  }
+  return { ok: true, value: sources, repaired };
+}
+
+function repairEmergency(
+  raw: unknown,
+  savedAt: string | null,
+  nowIso: string
+): RepairResult<RegisteredEmergency> {
+  if (!isPlainRecord(raw)) return { ok: false, reason: 'emergencia_no_es_objeto' };
+  if (!isNonEmptyString(raw.id)) return { ok: false, reason: 'emergencia_sin_id' };
+  if (!isNonEmptyString(raw.code)) return { ok: false, reason: 'emergencia_sin_codigo' };
+  if (!isNonEmptyString(raw.title)) return { ok: false, reason: 'emergencia_sin_titulo' };
+  if (typeof raw.category !== 'string' || !isValidEmergencyType(raw.category)) {
+    return { ok: false, reason: 'emergencia_categoria_invalida' };
+  }
+  if (typeof raw.alert_level !== 'string' || !isValidAlertLevel(raw.alert_level)) {
+    return { ok: false, reason: 'emergencia_alerta_invalida' };
+  }
+  if (typeof raw.status !== 'string' || !isValidEmergencyStatus(raw.status)) {
+    return { ok: false, reason: 'emergencia_estado_invalido' };
+  }
+  if (!Array.isArray(raw.provinces)) return { ok: false, reason: 'emergencia_provincias_invalidas' };
+  const provinces = raw.provinces.filter((province): province is string => isNonEmptyString(province));
+  if (provinces.length === 0) return { ok: false, reason: 'emergencia_sin_provincias' };
+  if (
+    !isNonEmptyString(raw.cantons) ||
+    !isNonEmptyString(raw.issuing_org) ||
+    !isNonEmptyString(raw.summary)
+  ) {
+    return { ok: false, reason: 'emergencia_campos_principales_invalidos' };
+  }
+
+  let repaired = provinces.length !== raw.provinces.length;
+
+  const createdAt = resolveDate(raw.created_at, [raw.updated_at, savedAt, raw.event_date], nowIso);
+  const updatedAt = resolveDate(
+    raw.updated_at,
+    [raw.created_at, createdAt.value, savedAt, raw.event_date],
+    nowIso
+  );
+  const eventDate = resolveDate(
+    raw.event_date,
+    [createdAt.value, updatedAt.value, savedAt],
+    nowIso
+  );
+  if (createdAt.repaired || updatedAt.repaired || eventDate.repaired) repaired = true;
+
+  const sources = repairSourceList(
+    raw.sources,
+    [createdAt.value, updatedAt.value, eventDate.value, savedAt],
+    nowIso
+  );
+  if (!sources.ok) return { ok: false, reason: sources.reason };
+  if (sources.repaired) repaired = true;
+
+  if (!Array.isArray(raw.recommended_categories)) {
+    return { ok: false, reason: 'emergencia_categorias_recomendadas_invalidas' };
+  }
+  const recommendedCategories = raw.recommended_categories.filter(
+    (category): category is NeedCategory =>
+      typeof category === 'string' && VALID_NEED_CATEGORIES.has(category as NeedCategory)
+  );
+  if (recommendedCategories.length !== raw.recommended_categories.length) repaired = true;
+
+  if (!isNonEmptyString(raw.submitted_by_role)) {
+    return { ok: false, reason: 'emergencia_rol_emisor_invalido' };
+  }
+  const validatedByRole = repairNullableString(raw.validated_by_role);
+  const validationNote = repairNullableString(raw.validation_note);
+  if (validatedByRole.repaired || validationNote.repaired) repaired = true;
+
+  const value: RegisteredEmergency = {
+    id: raw.id,
+    code: raw.code,
+    title: raw.title,
+    category: raw.category as EmergencyTypeId,
+    alert_level: raw.alert_level as EmergencyAlertLevel,
+    status: raw.status as EmergencyStatus,
+    provinces,
+    cantons: raw.cantons,
+    issuing_org: raw.issuing_org,
+    summary: raw.summary,
+    event_date: eventDate.value,
+    sources: sources.value,
+    recommended_categories: recommendedCategories,
+    submitted_by_role: raw.submitted_by_role,
+    validated_by_role: validatedByRole.value,
+    validation_note: validationNote.value,
+    created_at: createdAt.value,
+    updated_at: updatedAt.value,
+  };
+  if (Array.isArray(raw.media)) value.media = raw.media as RegisteredEmergency['media'];
+  if (Array.isArray(raw.photos)) value.photos = raw.photos as RegisteredEmergency['photos'];
+  return { ok: true, value, repaired };
+}
+
+function isValidFactCheckAiAnalysis(raw: unknown): raw is FactCheckAiAnalysis {
+  if (!isPlainRecord(raw)) return false;
+  if (
+    typeof raw.risk_signal !== 'string' ||
+    !VALID_AI_RISK_SIGNALS.has(raw.risk_signal as FactCheckAiAnalysis['risk_signal'])
+  ) {
+    return false;
+  }
+  if (!isStringArray(raw.observed_cues) || !isStringArray(raw.verification_questions)) {
+    return false;
+  }
+  if (
+    typeof raw.recommended_verdict !== 'string' ||
+    !isValidVerdict(raw.recommended_verdict)
+  ) {
+    return false;
+  }
+  if (!isStringValue(raw.summary)) return false;
+  if (
+    typeof raw.latency_ms !== 'number' ||
+    !Number.isFinite(raw.latency_ms) ||
+    raw.latency_ms < 0
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function repairFactCheck(
+  raw: unknown,
+  savedAt: string | null,
+  nowIso: string
+): RepairResult<FactCheckItem> {
+  if (!isPlainRecord(raw)) return { ok: false, reason: 'verificacion_no_es_objeto' };
+  if (!isNonEmptyString(raw.id)) return { ok: false, reason: 'verificacion_sin_id' };
+  if (!isNonEmptyString(raw.folio)) return { ok: false, reason: 'verificacion_sin_folio' };
+  if (!isNonEmptyString(raw.headline)) return { ok: false, reason: 'verificacion_sin_titular' };
+  if (!isNonEmptyString(raw.claim_summary)) {
+    return { ok: false, reason: 'verificacion_sin_resumen_afirmacion' };
+  }
+  if (typeof raw.media_kind !== 'string' || !isValidMediaKind(raw.media_kind)) {
+    return { ok: false, reason: 'verificacion_media_kind_invalido' };
+  }
+  if (!isNonEmptyString(raw.platform)) {
+    return { ok: false, reason: 'verificacion_plataforma_invalida' };
+  }
+  if (
+    !(
+      raw.file_size_bytes === null ||
+      (typeof raw.file_size_bytes === 'number' &&
+        Number.isInteger(raw.file_size_bytes) &&
+        raw.file_size_bytes >= 0)
+    )
+  ) {
+    return { ok: false, reason: 'verificacion_tamano_archivo_invalido' };
+  }
+  if (!isNonEmptyString(raw.content_sha256)) {
+    return { ok: false, reason: 'verificacion_sin_huella' };
+  }
+  if (!isNonEmptyString(raw.province)) {
+    return { ok: false, reason: 'verificacion_sin_provincia' };
+  }
+  if (typeof raw.verdict !== 'string' || !isValidVerdict(raw.verdict)) {
+    return { ok: false, reason: 'verificacion_veredicto_invalido' };
+  }
+  const aiAnalysisRaw = raw.ai_analysis;
+  if (
+    aiAnalysisRaw !== null &&
+    aiAnalysisRaw !== undefined &&
+    !isValidFactCheckAiAnalysis(aiAnalysisRaw)
+  ) {
+    return { ok: false, reason: 'verificacion_ai_analysis_invalido' };
+  }
+  if (!isNonEmptyString(raw.submitted_by_name)) {
+    return { ok: false, reason: 'verificacion_sin_autor' };
+  }
+
+  let repaired = false;
+
+  let sourceUrl = '';
+  if (typeof raw.source_url === 'string') sourceUrl = raw.source_url;
+  else repaired = true;
+
+  let explanation = '';
+  if (typeof raw.explanation === 'string') explanation = raw.explanation;
+  else repaired = true;
+
+  const fileName = repairNullableString(raw.file_name);
+  const fileMime = repairNullableString(raw.file_mime);
+  const imagePreview = repairNullableString(raw.image_preview_data_url);
+  const emergencyId = repairNullableString(raw.emergency_id);
+  const duplicateOfFolio = repairNullableString(raw.duplicate_of_folio);
+  const reviewedByRole = repairNullableString(raw.reviewed_by_role);
+  if (
+    fileName.repaired ||
+    fileMime.repaired ||
+    imagePreview.repaired ||
+    emergencyId.repaired ||
+    duplicateOfFolio.repaired ||
+    reviewedByRole.repaired ||
+    aiAnalysisRaw === undefined
+  ) {
+    repaired = true;
+  }
+
+  const createdAt = resolveDate(raw.created_at, [raw.updated_at, savedAt, raw.published_at], nowIso);
+  const updatedAt = resolveDate(
+    raw.updated_at,
+    [raw.created_at, createdAt.value, savedAt, raw.published_at],
+    nowIso
+  );
+  if (createdAt.repaired || updatedAt.repaired) repaired = true;
+
+  let publishedAt: string | null = null;
+  if (raw.published_at !== null && raw.published_at !== undefined) {
+    const cleanedPublished = isValidDateString(raw.published_at)
+      ? firstValidDate(raw.published_at)
+      : null;
+    if (cleanedPublished === null) {
+      publishedAt = null;
+      repaired = true;
+    } else {
+      publishedAt = cleanedPublished;
+      if (cleanedPublished !== raw.published_at) repaired = true;
+    }
+  } else if (raw.published_at === undefined) {
+    repaired = true;
+  }
+
+  const referenceSources = repairSourceList(
+    raw.reference_sources,
+    [createdAt.value, updatedAt.value, publishedAt, savedAt],
+    nowIso
+  );
+  if (!referenceSources.ok) {
+    return { ok: false, reason: `verificacion_${referenceSources.reason}` };
+  }
+  if (referenceSources.repaired) repaired = true;
+
+  const value: FactCheckItem = {
+    id: raw.id,
+    folio: raw.folio,
+    headline: raw.headline,
+    claim_summary: raw.claim_summary,
+    media_kind: raw.media_kind as FactCheckMediaKind,
+    platform: raw.platform,
+    source_url: sourceUrl,
+    file_name: fileName.value,
+    file_mime: fileMime.value,
+    file_size_bytes: raw.file_size_bytes as number | null,
+    content_sha256: raw.content_sha256,
+    image_preview_data_url: imagePreview.value,
+    province: raw.province,
+    emergency_id: emergencyId.value,
+    verdict: raw.verdict as FactCheckVerdict,
+    explanation,
+    reference_sources: referenceSources.value,
+    duplicate_of_folio: duplicateOfFolio.value,
+    ai_analysis: (aiAnalysisRaw ?? null) as FactCheckItem['ai_analysis'],
+    submitted_by_name: raw.submitted_by_name,
+    reviewed_by_role: reviewedByRole.value,
+    published_at: publishedAt,
+    created_at: createdAt.value,
+    updated_at: updatedAt.value,
+  };
+  return { ok: true, value, repaired };
+}
+
 const savedEditorial = loadPersisted<EditorialPersistedState>('editorial');
 if (savedEditorial) {
+  const savedAt = getLoadedSnapshotSavedAt('editorial');
+  const nowIso = new Date().toISOString();
+  const reasons: Record<string, number> = {};
+  let keptEmergencies = 0;
+  let keptFactChecks = 0;
+  let discardedEmergencies = 0;
+  let discardedFactChecks = 0;
+  let repairedEmergencies = 0;
+  let repairedFactChecks = 0;
+
+  const discard = (raw: unknown, reason: string): void => {
+    recordDiscarded('editorial', raw, reason);
+    reasons[reason] = (reasons[reason] ?? 0) + 1;
+  };
+
   if (Array.isArray(savedEditorial.emergencies)) {
-    const validEmergencies = savedEditorial.emergencies.filter(
-      (item) => item && typeof item.id === 'string'
-    );
-    const merged = mergeSavedWithSeeds(emergenciesStore, refreshUntouched(emergenciesStore, validEmergencies));
+    const accepted: RegisteredEmergency[] = [];
+    const seenIds = new Set<string>();
+    for (const candidate of savedEditorial.emergencies as unknown[]) {
+      const result = repairEmergency(candidate, savedAt, nowIso);
+      if (!result.ok) {
+        discardedEmergencies += 1;
+        discard(candidate, result.reason);
+        continue;
+      }
+      if (seenIds.has(result.value.id)) {
+        discardedEmergencies += 1;
+        discard(candidate, 'emergencia_id_duplicado');
+        continue;
+      }
+      seenIds.add(result.value.id);
+      if (result.repaired) repairedEmergencies += 1;
+      accepted.push(result.value);
+    }
+    keptEmergencies = accepted.length;
+    const merged = mergeSavedWithSeeds(emergenciesStore, refreshUntouched(emergenciesStore, accepted));
     emergenciesStore.splice(0, emergenciesStore.length, ...merged);
   }
+
   if (Array.isArray(savedEditorial.fact_checks)) {
-    const validFactChecks = savedEditorial.fact_checks.filter(
-      (item) => item && typeof item.id === 'string'
-    );
-    factChecksStore.splice(0, factChecksStore.length, ...validFactChecks);
+    const accepted: FactCheckItem[] = [];
+    const seenIds = new Set<string>();
+    for (const candidate of savedEditorial.fact_checks as unknown[]) {
+      const result = repairFactCheck(candidate, savedAt, nowIso);
+      if (!result.ok) {
+        discardedFactChecks += 1;
+        discard(candidate, result.reason);
+        continue;
+      }
+      if (seenIds.has(result.value.id)) {
+        discardedFactChecks += 1;
+        discard(candidate, 'verificacion_id_duplicado');
+        continue;
+      }
+      seenIds.add(result.value.id);
+      if (result.repaired) repairedFactChecks += 1;
+      accepted.push(result.value);
+    }
+    keptFactChecks = accepted.length;
+    factChecksStore.splice(0, factChecksStore.length, ...accepted);
   }
+
+  const totalDiscarded = discardedEmergencies + discardedFactChecks;
+  const totalKept = keptEmergencies + keptFactChecks;
+  const totalRepaired = repairedEmergencies + repairedFactChecks;
+  flushDiscarded('editorial');
+  logHydrationSummary({
+    store: 'editorial',
+    kept: totalKept,
+    discarded: totalDiscarded,
+    repaired: totalRepaired,
+    reasons: Object.keys(reasons).length > 0 ? reasons : undefined,
+  });
 }
 
 export function isValidEmergencyType(raw: unknown): raw is EmergencyTypeId {

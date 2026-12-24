@@ -193,8 +193,24 @@ npm start
 | `PAQUIDERMUS_BASE_URL` | Servidor | URL opcional de la instancia Paquidermus Index (ej. `https://index.ayudaecuador.online`). |
 | `PAQUIDERMUS_API_KEY` | Servidor | Clave de acceso al índice Paquidermus (solo Fase 1). |
 | `LOPDP_DPO_EMAIL` | Servidor | Correo de contacto del delegado/canal de derechos ARCO+. |
-| `PERSISTENCE_DIR` | Servidor | Directorio de instantáneas JSON atómicas para donaciones, reportes, editorial, vías, enlaces cortos, fuentes, voluntarios, gobernanza, mensajería, operaciones federadas, ontología, fuentes RSS, apps y claves de Paquidermus y Fase 2. Debe ser privado y escribible. |
+| `PERSISTENCE_DIR` | Servidor | Directorio de instantáneas JSON atómicas para donaciones, reportes, editorial, vías, enlaces cortos, fuentes, voluntarios, gobernanza, mensajería, operaciones federadas, ontología, fuentes RSS, apps y claves de Paquidermus y Fase 2. Debe ser privado (`0700`) y escribible. Un lock de escritor único impide compartirlo entre procesos. |
 | `PERSISTENCE_DISABLED` | Servidor | `1` desactiva la persistencia local y deja los almacenes solo en memoria. |
+| `PERSISTENCE_LOCK_HEARTBEAT_MS` | Servidor | Intervalo del latido del lock en milisegundos (`5000`, mínimo `100`). |
+| `PERSISTENCE_LOCK_TTL_MS` | Servidor | Tiempo sin latido antes de considerar abandonado el lock (`20000`, mínimo `200`; al menos `2x` el latido). |
+| `SEAL_DELAY_MS` | Servidor | Retardo en milisegundos antes de cifrar instantáneas en claro (`600000`, 10 minutos). |
+| `LOPDP_HMAC_KEY` | Servidor | Clave de 64 hex chars que cifra pedidos, fotos, solicitudes de derechos e instantáneas de persistencia. Sin ella se guardan en claro. Guarda una copia fuera del servidor. |
+| `LOPDP_HMAC_KEY_ANTERIOR` | Servidor | Clave anterior para leer datos cifrados tras rotar `LOPDP_HMAC_KEY`. Admite varias separadas por coma. |
+
+#### Persistencia endurecida
+
+- La escritura usa un temporal en `PERSISTENCE_DIR`, `fsync`, renombrado atómico y `fsync` del directorio. Los archivos quedan en `0600` y el directorio en `0700`. Si falla una escritura, el servidor sigue en memoria y registra el error.
+- El lock `.persistence.lock` contiene PID, host y token. Se renueva con un latido, se libera al terminar el proceso y caduca al superar `PERSISTENCE_LOCK_TTL_MS`. En el mismo host se detecta además un PID muerto o reciclado. Un segundo proceso sobre el mismo directorio falla al arrancar.
+- Cada instantánea es un sobre JSON con `version: 1` y `data`. Un JSON dañado se aparta como `.corrupt-<timestamp>`; una versión desconocida como `.unsupported-v<N>-<timestamp>`; y un archivo con otra clave como `.otra-clave-<timestamp>`.
+- Si no se puede apartar un archivo inválido o una lectura falla por otra causa, ese snapshot queda bloqueado en `blocked_snapshots` y no se sobrescribe.
+- Antes de sobrescribir un snapshot, los registros que la hidratación no pudo conservar se guardan en `<almacen>.descartados-<AAAA-MM-DD>.json` (versión 1, `store`, `saved_at` y `entries` con `reason` y `raw`). El archivo del día se anexa sin duplicados por hash, se cifra si `LOPDP_HMAC_KEY` está activo y se escribe de forma atómica. Si no se puede leer o escribir, no se sobrescribe el snapshot y la escritura falla con `DISCARD_BACKUP_FAILED`.
+- La hidratación repara fechas secundarias inválidas cuando encuentra una fecha válida en el registro y registra cuántas reparó. Los registros sin fecha recuperable se descartan y quedan en el archivo de descartados.
+- La salud pública no expone detalles de persistencia. `GET /api/health` devuelve `{ status, timezone }` y `GET /api/v1/health` devuelve `ok`, `status` y contadores. `status` es `ok` o `degradado`; con persistencia activa pasa a `degradado` si hay snapshots bloqueados, falló la última escritura, hubo error de lectura o el lock no está tomado.
+- El detalle completo está en `GET /api/v1/health/persistence`, solo para el equipo: 401 sin credencial, 403 con rol no autorizado y 200 con `status`, `enabled`, `lock_held`, `encryption_enabled`, `blocked_snapshots`, `last_write_ok`, `last_write_at`, `last_write_error`, `last_write_error_at`, `last_read_error` y `last_read_error_at`. La respuesta usa `Cache-Control: no-store, private`.
 
 ---
 
@@ -205,7 +221,9 @@ Todas las rutas viven bajo `/api/` y devuelven JSON salvo los feeds `.lnd`, `LIC
 Límites por persona y por minuto: 120 en toda la API; 10 en `POST /api/v1/muro` y `POST /api/v1/community/ideas`; 30 en `POST /api/v1/community/ideas/:id/vote`; 20 en `POST /api/v1/a2a/reports` y `POST /api/v1/quick-reports`. Al pasarlo, la respuesta es 429 con `Retry-After`.
 
 ### 6.1 Salud, contratos y documentación
-- `GET /api/health` — estado básico del servicio.
+- `GET /api/health`: estado público básico del servicio (`status` y `timezone`, sin detalles de persistencia).
+- `GET /api/v1/health`: estado público del servicio con `ok`, `status` (`ok` o `degradado`) y contadores operativos; no incluye detalles de persistencia.
+- `GET /api/v1/health/persistence`: detalle de persistencia solo para el equipo. Responde 401 sin credencial, 403 con un rol no autorizado y 200 con `status`, `enabled`, `lock_held`, `encryption_enabled`, `blocked_snapshots`, `last_write_ok`, `last_write_at`, `last_write_error`, `last_write_error_at`, `last_read_error` y `last_read_error_at`. Usa `Cache-Control: no-store, private`.
 - `GET /api/v1/openapi.json` — contrato OpenAPI 3.1 autodescubrible.
 - `GET /api/v1/agent-playbook.json` — reglas humanas, roles y conectores para agentes MCP.
 - `GET /docs/DOCUMENTACION_COLABORADORES.md` — descarga directa de esta guía extensa.

@@ -1,10 +1,11 @@
-import type { HelpType } from '../src/types/centerHelp.ts';
+import { HELP_TYPES, type HelpType } from '../src/types/centerHelp.ts';
 import crypto from 'node:crypto';
 import { EL_NINO_2026_RECORDS, type CuratedTimelineRecord } from './elNino2026Seed.ts';
 import {
   bootstrapAutoEdges,
   computeImpactPreview,
   getDefaultTtl,
+  getEntityTypeDef,
   getFlowForCategory,
   getInitialStateForCategory,
   isKnownCategory,
@@ -13,7 +14,17 @@ import {
 } from './ontologyRegistry.ts';
 import { verifyOntologyEdgesAgainstData } from './graphVerify.ts';
 import { redactSensitiveData } from './sourcesStore.ts';
-import { loadPersisted, mergeSavedWithSeeds, refreshUntouched, savePersisted } from './persistence.ts';
+import {
+  firstValidDate,
+  flushDiscarded,
+  getLoadedSnapshotSavedAt,
+  loadPersisted,
+  logHydrationSummary,
+  mergeSavedWithSeeds,
+  recordDiscarded,
+  refreshUntouched,
+  savePersisted,
+} from './persistence.ts';
 
 export type IntakeFlow = 'centros' | 'necesidades' | 'vias_alertas';
 
@@ -300,15 +311,338 @@ function seedFromPublicElNino(): IntakeItem[] {
 
 const intakeStore: IntakeItem[] = seedFromPublicElNino();
 
+const INTAKE_VALID_CURATION_STATES = new Set<IntakeCurationState>([
+  'en_cola',
+  'aprobado',
+  'por_confirmar',
+  'descartado',
+]);
+const INTAKE_VALID_VERIFICATION_TIERS = new Set<IntakeVerificationTier>([
+  'oficial',
+  'centro',
+  'medio',
+  'ciudadano',
+  'por_confirmar',
+]);
+const MAX_INTAKE_TTL_HOURS = 8_760;
+const VALID_HELP_TYPES = new Set<HelpType>(HELP_TYPES.map((entry) => entry.id));
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function stableStringify(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map((entry) => stableStringify(entry)).join(',')}]`;
+  }
+  if (isPlainRecord(value)) {
+    const keys = Object.keys(value).sort();
+    return `{${keys
+      .map((key) => `${JSON.stringify(key)}:${stableStringify(value[key])}`)
+      .join(',')}}`;
+  }
+  return JSON.stringify(value) ?? 'undefined';
+}
+
+function repairText(value: unknown, maxLength: number): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  return trimmed.slice(0, maxLength);
+}
+
+function firstText(maxLength: number, ...candidates: unknown[]): string | null {
+  for (const candidate of candidates) {
+    const text = repairText(candidate, maxLength);
+    if (text !== null) return text;
+  }
+  return null;
+}
+
+function repairDate(
+  value: unknown,
+  fallbacks: unknown[],
+  snapshotSavedAt: string | null,
+  nowIso: string
+): string {
+  return firstValidDate(value, ...fallbacks, snapshotSavedAt, nowIso) ?? nowIso;
+}
+
+function repairCoordinate(value: unknown, min: number, max: number): number | null {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) && value >= min && value <= max ? value : null;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    const parsed = Number(trimmed);
+    if (Number.isFinite(parsed) && parsed >= min && parsed <= max) return parsed;
+  }
+  return null;
+}
+
+function repairStringList(value: unknown, maxEntries: number, maxLength: number): string[] {
+  if (!Array.isArray(value)) return [];
+  const out: string[] = [];
+  for (const entry of value.slice(0, maxEntries)) {
+    const text = repairText(entry, maxLength);
+    if (text !== null) out.push(text);
+  }
+  return out;
+}
+
+function repairFlyerDataUrl(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 2_000_000) return null;
+  if (!/^data:image\/(?:jpeg|jpg|png|webp);base64,[a-zA-Z0-9+/=\r\n]+$/.test(trimmed)) {
+    return null;
+  }
+  return trimmed;
+}
+
+function repairSources(value: unknown, defaultDate: string): IntakeSourceRef[] {
+  if (!Array.isArray(value)) return [];
+  const out: IntakeSourceRef[] = [];
+  for (const rawEntry of value.slice(0, 100)) {
+    if (!isPlainRecord(rawEntry)) continue;
+    if (typeof rawEntry.url !== 'string') continue;
+    const url = rawEntry.url.trim().slice(0, 2_048);
+    if (!/^https?:\/\//i.test(url)) continue;
+    const label = repairText(rawEntry.label, 500) ?? 'Fuente reportada';
+    const addedAt = firstValidDate(rawEntry.added_at, defaultDate) ?? defaultDate;
+    out.push({ url, label, added_at: addedAt });
+  }
+  return out;
+}
+
+function repairRelocationHistory(value: unknown, defaultDate: string): IntakeRelocationEvent[] {
+  if (!Array.isArray(value)) return [];
+  const out: IntakeRelocationEvent[] = [];
+  for (const rawEntry of value.slice(0, 200)) {
+    if (!isPlainRecord(rawEntry)) continue;
+    const fromAddress = repairText(rawEntry.from_address, 500) ?? 'Dirección anterior no precisada';
+    const toAddress = repairText(rawEntry.to_address, 500) ?? 'Dirección destino no precisada';
+    const changedAt = firstValidDate(rawEntry.changed_at, defaultDate) ?? defaultDate;
+    const note = repairText(rawEntry.note, 2_000);
+    const event: IntakeRelocationEvent = {
+      from_address: fromAddress,
+      to_address: toAddress,
+      changed_at: changedAt,
+    };
+    if (note !== null) event.note = note;
+    out.push(event);
+  }
+  return out;
+}
+
+type IntakeNormalizationResult =
+  | { item: IntakeItem; repaired: boolean }
+  | { rejected: string };
+
+function normalizePersistedIntakeItem(
+  raw: unknown,
+  context: { snapshotSavedAt: string | null; nowIso: string }
+): IntakeNormalizationResult {
+  if (!isPlainRecord(raw)) return { rejected: 'no_objeto' };
+
+  const id = repairText(raw.id, 128);
+  if (!id) return { rejected: 'id_invalido' };
+
+  if (typeof raw.category !== 'string') return { rejected: 'categoria_invalida' };
+  const category = raw.category.trim().toLowerCase().slice(0, 64);
+  if (!category || !isKnownCategory(category)) return { rejected: 'categoria_invalida' };
+  const typeDef = getEntityTypeDef(category);
+  if (!typeDef) return { rejected: 'categoria_invalida' };
+
+  const helpTypes = Array.isArray(raw.help_types)
+    ? Array.from(
+        new Set(
+          raw.help_types.filter(
+            (value): value is HelpType => typeof value === 'string' && VALID_HELP_TYPES.has(value as HelpType)
+          )
+        )
+      )
+    : [];
+
+  const flow = flowForCategory(category);
+  const code = repairText(raw.code, 64) ?? `REP-${id}`.slice(0, 64);
+  const idempotencyKey = repairText(raw.idempotency_key, 500);
+
+  const title = firstText(300, raw.title, raw.summary, raw.raw_text) ?? 'Reporte ciudadano en revisión';
+  const rawText =
+    typeof raw.raw_text === 'string'
+      ? raw.raw_text.slice(0, 10_000)
+      : firstText(10_000, raw.summary, raw.title) ?? '';
+  const summary = firstText(10_000, raw.summary, raw.title, raw.raw_text, rawText) ?? title;
+  const province = firstText(160, raw.province) ?? 'Por confirmar';
+  const city = firstText(160, raw.city) ?? 'Por confirmar';
+
+  const createdAt = repairDate(
+    raw.created_at,
+    [raw.source_published_at, raw.last_confirmed_at, raw.updated_at],
+    context.snapshotSavedAt,
+    context.nowIso
+  );
+  const updatedAt = repairDate(
+    raw.updated_at,
+    [raw.last_confirmed_at, createdAt, raw.source_published_at],
+    context.snapshotSavedAt,
+    context.nowIso
+  );
+  const sourcePublishedAt = repairDate(
+    raw.source_published_at,
+    [raw.created_at, raw.last_confirmed_at, updatedAt],
+    context.snapshotSavedAt,
+    context.nowIso
+  );
+  const lastConfirmedAt = repairDate(
+    raw.last_confirmed_at,
+    [sourcePublishedAt, raw.created_at, updatedAt],
+    context.snapshotSavedAt,
+    context.nowIso
+  );
+
+  const sources = repairSources(raw.sources, sourcePublishedAt);
+  const relocationHistory = repairRelocationHistory(raw.relocation_history, lastConfirmedAt);
+
+  const ttlCandidate =
+    typeof raw.ttl_hours === 'number'
+      ? raw.ttl_hours
+      : typeof raw.ttl_hours === 'string' && raw.ttl_hours.trim()
+        ? Number(raw.ttl_hours)
+        : Number.NaN;
+  const ttlHours =
+    Number.isFinite(ttlCandidate) && ttlCandidate > 0
+      ? Math.min(ttlCandidate, MAX_INTAKE_TTL_HOURS)
+      : TTL_BY_CATEGORY[category] || getDefaultTtl(category);
+
+  const rawOperationalStatus = repairText(raw.operational_status, 120);
+  const operationalStatus =
+    rawOperationalStatus && typeDef.states.some((state) => state.id === rawOperationalStatus)
+      ? rawOperationalStatus
+      : getInitialStateForCategory(category);
+
+  const rawCurationState = typeof raw.curation_state === 'string' ? raw.curation_state.trim() : '';
+  const curationState = INTAKE_VALID_CURATION_STATES.has(rawCurationState as IntakeCurationState)
+    ? (rawCurationState as IntakeCurationState)
+    : 'en_cola';
+
+  const rawVerificationTier =
+    typeof raw.verification_tier === 'string' ? raw.verification_tier.trim() : '';
+  const verificationTier = INTAKE_VALID_VERIFICATION_TIERS.has(
+    rawVerificationTier as IntakeVerificationTier
+  )
+    ? (rawVerificationTier as IntakeVerificationTier)
+    : 'por_confirmar';
+
+  const item: IntakeItem = {
+    id,
+    code,
+    idempotency_key: idempotencyKey,
+    flow,
+    category,
+    title,
+    raw_text: rawText,
+    summary,
+    province,
+    city,
+    address_or_ref: repairText(raw.address_or_ref, 500),
+    latitude: repairCoordinate(raw.latitude, -90, 90),
+    longitude: repairCoordinate(raw.longitude, -180, 180),
+    public_contact: repairText(raw.public_contact, 500),
+    operating_hours: repairText(raw.operating_hours, 500),
+    items_or_capacity: repairText(raw.items_or_capacity, 1_000),
+    ...(helpTypes.length > 0 ? { help_types: helpTypes } : {}),
+    alternate_route: repairText(raw.alternate_route, 1_000),
+    flyer_image_data_url: repairFlyerDataUrl(raw.flyer_image_data_url),
+    ocr_text: repairText(raw.ocr_text, 10_000),
+    text_incomplete: typeof raw.text_incomplete === 'boolean' ? raw.text_incomplete : false,
+    noise_flag: repairText(raw.noise_flag, 120),
+    redacted_flags: repairStringList(raw.redacted_flags, 100, 120),
+    sources,
+    source_published_at: sourcePublishedAt,
+    last_confirmed_at: lastConfirmedAt,
+    ttl_hours: ttlHours,
+    operational_status: operationalStatus,
+    curation_state: curationState,
+    verification_tier: verificationTier,
+    relocation_history: relocationHistory,
+    possible_duplicate_of: repairText(raw.possible_duplicate_of, 128),
+    merged_from_ids: repairStringList(raw.merged_from_ids, 200, 128),
+    curator_note: repairText(raw.curator_note, 4_000),
+    created_at: createdAt,
+    updated_at: updatedAt,
+  };
+
+  return { item, repaired: stableStringify(raw) !== stableStringify(item) };
+}
+
+interface IntakeHydrationResult {
+  items: IntakeItem[];
+  kept: number;
+  discarded: number;
+  repaired: number;
+  reasons: Record<string, number>;
+}
+
+function normalizePersistedIntakeSnapshot(
+  saved: unknown[],
+  snapshotSavedAt: string | null
+): IntakeHydrationResult {
+  const nowIso = new Date().toISOString();
+  const seenIds = new Set<string>();
+  const items: IntakeItem[] = [];
+  const reasons: Record<string, number> = {};
+  let discarded = 0;
+  let repaired = 0;
+
+  const discard = (raw: unknown, reason: string): void => {
+    discarded += 1;
+    reasons[reason] = (reasons[reason] ?? 0) + 1;
+    recordDiscarded('intake', raw, reason);
+  };
+
+  for (const raw of saved) {
+    const result = normalizePersistedIntakeItem(raw, { snapshotSavedAt, nowIso });
+    if ('rejected' in result) {
+      discard(raw, result.rejected);
+      continue;
+    }
+    // El único duplicado que se descarta es el que repite id: dos reportes con
+    // el mismo code o la misma idempotency_key pero distinto id son válidos.
+    if (seenIds.has(result.item.id)) {
+      discard(raw, 'id_duplicado');
+      continue;
+    }
+    seenIds.add(result.item.id);
+    if (result.repaired) repaired += 1;
+    items.push(result.item);
+  }
+
+  return { items, kept: items.length, discarded, repaired, reasons };
+}
+
 function persistIntakeState(): void {
   savePersisted<IntakeItem[]>('intake', intakeStore);
 }
 
-const savedIntake = loadPersisted<IntakeItem[]>('intake');
-if (Array.isArray(savedIntake) && savedIntake.length > 0) {
-  const validSaved = savedIntake.filter((item) => item && typeof item.id === 'string');
-  const merged = mergeSavedWithSeeds(intakeStore, refreshUntouched(intakeStore, validSaved));
+const savedIntake = loadPersisted<unknown>('intake');
+if (Array.isArray(savedIntake)) {
+  const hydration = normalizePersistedIntakeSnapshot(
+    savedIntake,
+    getLoadedSnapshotSavedAt('intake')
+  );
+  const merged = mergeSavedWithSeeds(intakeStore, refreshUntouched(intakeStore, hydration.items));
   intakeStore.splice(0, intakeStore.length, ...merged);
+  flushDiscarded('intake');
+  logHydrationSummary({
+    store: 'intake',
+    kept: hydration.kept,
+    discarded: hydration.discarded,
+    repaired: hydration.repaired,
+    reasons: hydration.reasons,
+  });
 }
 
 bootstrapAutoEdges(intakeStore);

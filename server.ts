@@ -102,7 +102,7 @@ import { createWallRouter } from './server/wall.ts';
 import { encryptionEnabled } from './server/atRest.ts';
 import { createSsoRouter, ssoLogoutUrl } from './server/auth/sso.ts';
 import { LOPDP_CONSENT_VERSION, readConsent } from './server/consent.ts';
-import { SEAL_DELAY_MS, sealPersisted } from './server/persistence.ts';
+import { SEAL_DELAY_MS, getPersistenceHealth, getPersistenceStatus, sealPersisted } from './server/persistence.ts';
 import { privateFiles } from './server/privateFiles.ts';
 import { adminRightsRouter, publicRightsRouter, RIGHTS_DAYS } from './server/rightsRequests.ts';
 import { RIGHTS } from './src/types/rightsRequests.ts';
@@ -431,7 +431,10 @@ function createRateLimiter(bucketName: string, maxRequests: number, windowMs: nu
 }
 
 app.get('/api/health', (_req, res) => {
-  res.json({ status: 'ok', timezone: 'America/Guayaquil' });
+  res.json({
+    status: getPersistenceStatus(),
+    timezone: 'America/Guayaquil',
+  });
 });
 
 app.use('/api/ai', createRateLimiter('ai', 15, 60_000));
@@ -1775,7 +1778,7 @@ function escapeHtmlSimple(val: string): string {
     .replace(/"/g, '&quot;');
 }
 
-app.get('/r/:code', (req, res) => {
+app.get('/r/:code', createRateLimiter('redirect', 120, 60_000), (req, res) => {
   const link = getShortLink(req.params.code);
   if (!link) {
     res.status(404).type('html').send(
@@ -5933,14 +5936,34 @@ app.get('/api/v1/docs/full/:filename', async (req, res) => {
 // 11. Health Alias (Docker / Baremetal) & Zero-Friction Intake + Curation Queue
 // ---------------------------------------------------------------------------
 app.get('/api/v1/health', (_req, res) => {
+  const status = getPersistenceStatus();
   res.json({
-    ok: true,
+    ok: status === 'ok',
+    status,
     service: 'ayudaecuador-backend',
     timezone: 'America/Guayaquil',
     verified_official_centers: PUBLIC_ALL_CENTERS.length,
     active_emergencies: getActiveValidatedEmergencies().length,
     roads_tracked: listInfrastructureReports().length,
     ts: new Date().toISOString(),
+  });
+});
+
+// Detalle de persistencia solo para el equipo: no expone cifrado ni almacenes en público.
+app.get('/api/v1/health/persistence', (req, res) => {
+  const actor = resolveActor(req);
+  if (!actor.authenticated) {
+    res.status(401).json({ error: 'Entra con tu credencial del equipo para ver el detalle de persistencia.' });
+    return;
+  }
+  if (!isTeam(req)) {
+    res.status(403).json({ error: 'Tu credencial no tiene permiso para ver el detalle de persistencia.' });
+    return;
+  }
+  res.setHeader('Cache-Control', 'no-store, private');
+  res.json({
+    status: getPersistenceStatus(),
+    ...getPersistenceHealth(),
   });
 });
 

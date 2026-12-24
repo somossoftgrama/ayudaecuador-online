@@ -1,6 +1,15 @@
 import crypto from 'node:crypto';
 import type { Request } from 'express';
-import { loadPersisted, savePersisted } from './persistence.ts';
+import {
+  firstValidDate,
+  flushDiscarded,
+  getLoadedSnapshotSavedAt,
+  loadPersisted,
+  logHydrationSummary,
+  recordDiscarded,
+  savePersisted,
+  type HydrationSummary,
+} from './persistence.ts';
 
 export type ShortLinkKind = 'center' | 'donation_lot' | 'source_verification';
 export type ShortLinkStatus = 'activo' | 'revocado';
@@ -29,21 +38,280 @@ const ALLOWED_PATH_PREFIXES: Record<ShortLinkKind, string> = {
 
 const shortLinksStore = new Map<string, ShortLinkRecord>();
 const targetKeyIndex = new Map<string, string>(); // `${kind}:${target_key}` -> code
+const SHORT_LINK_KINDS = new Set<ShortLinkKind>(['center', 'donation_lot', 'source_verification']);
+const PHASE_TWO_PATH = /reunification|fase2|phase2|persona|mascota/i;
+
+let scanFlushTimer: NodeJS.Timeout | null = null;
+let scanPersistPending = false;
+
+function readScanDebounceMs(): number {
+  const raw = Number(process.env.SHORT_LINK_SCAN_DEBOUNCE_MS);
+  if (Number.isFinite(raw) && raw >= 20) return Math.min(Math.floor(raw), 60_000);
+  return 1_000;
+}
+
+const SCAN_FLUSH_DEBOUNCE_MS = readScanDebounceMs();
+
+function saveShortLinksSnapshot(): boolean {
+  return savePersisted<ShortLinkRecord[]>('short_links', Array.from(shortLinksStore.values()));
+}
+
+function clearPendingScanFlush(): void {
+  if (scanFlushTimer) {
+    clearTimeout(scanFlushTimer);
+    scanFlushTimer = null;
+  }
+  scanPersistPending = false;
+}
 
 function persistShortLinksState(): void {
-  savePersisted<ShortLinkRecord[]>('short_links', Array.from(shortLinksStore.values()));
+  clearPendingScanFlush();
+  saveShortLinksSnapshot();
 }
 
-const savedShortLinks = loadPersisted<ShortLinkRecord[]>('short_links');
-if (Array.isArray(savedShortLinks)) {
-  for (const record of savedShortLinks) {
-    if (!record || typeof record.code !== 'string' || typeof record.target_key !== 'string') {
-      continue;
-    }
-    shortLinksStore.set(record.code, record);
-    targetKeyIndex.set(`${record.kind}:${record.target_key.toLowerCase()}`, record.code);
+function scheduleScanPersist(): void {
+  scanPersistPending = true;
+  if (scanFlushTimer) return;
+  scanFlushTimer = setTimeout(() => {
+    scanFlushTimer = null;
+    if (!scanPersistPending) return;
+    scanPersistPending = false;
+    saveShortLinksSnapshot();
+  }, SCAN_FLUSH_DEBOUNCE_MS);
+  scanFlushTimer.unref();
+}
+
+export function flushShortLinks(): boolean {
+  if (!scanPersistPending) return true;
+  clearPendingScanFlush();
+  return saveShortLinksSnapshot();
+}
+
+// Se registra antes de loadPersisted para que el volcado ocurra mientras el lock sigue tomado.
+process.once('exit', () => {
+  flushShortLinks();
+});
+
+function isShortLinkKind(value: unknown): value is ShortLinkKind {
+  return typeof value === 'string' && SHORT_LINK_KINDS.has(value as ShortLinkKind);
+}
+
+function normalizeExternalUrl(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? trimmed : null;
+  } catch {
+    return null;
   }
 }
+
+interface HydratedRecord {
+  record: ShortLinkRecord | null;
+  reason?: string;
+  repaired: number;
+}
+
+function hydrateShortLinkRecord(raw: unknown, savedAt: string | null, now: string): HydratedRecord {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { record: null, reason: 'invalido:estructura', repaired: 0 };
+  }
+  const source = raw as Record<string, unknown>;
+
+  if (typeof source.code !== 'string') {
+    return { record: null, reason: 'invalido:code', repaired: 0 };
+  }
+  const code = sanitizeCode(source.code);
+  if (!code) return { record: null, reason: 'invalido:code', repaired: 0 };
+
+  if (!isShortLinkKind(source.kind)) {
+    return { record: null, reason: 'invalido:kind', repaired: 0 };
+  }
+  const kind = source.kind;
+
+  if (typeof source.target_key !== 'string') {
+    return { record: null, reason: 'invalido:target_key', repaired: 0 };
+  }
+  const targetKey = source.target_key.trim();
+  if (!targetKey) return { record: null, reason: 'invalido:target_key', repaired: 0 };
+
+  if (typeof source.canonical_path !== 'string') {
+    return { record: null, reason: 'invalido:canonical_path', repaired: 0 };
+  }
+  const canonicalPath = source.canonical_path.trim();
+  if (!canonicalPath.startsWith(ALLOWED_PATH_PREFIXES[kind])) {
+    return { record: null, reason: 'invalido:canonical_path', repaired: 0 };
+  }
+  if (PHASE_TWO_PATH.test(canonicalPath)) {
+    return { record: null, reason: 'invalido:fase2', repaired: 0 };
+  }
+
+  let status: ShortLinkStatus;
+  if (source.status === undefined || source.status === null) status = 'activo';
+  else if (source.status === 'activo' || source.status === 'revocado') status = source.status;
+  else return { record: null, reason: 'invalido:status', repaired: 0 };
+
+  const scanCount =
+    typeof source.scan_count === 'number' && Number.isFinite(source.scan_count)
+      ? Math.max(0, Math.floor(source.scan_count))
+      : 0;
+
+  const label =
+    typeof source.label === 'string' && source.label.trim()
+      ? source.label.trim().slice(0, 120)
+      : code;
+  const externalUrl = normalizeExternalUrl(source.external_redir_url);
+  const externalId =
+    externalUrl && typeof source.external_redir_id === 'string' && source.external_redir_id.trim()
+      ? source.external_redir_id.trim()
+      : null;
+  const createdByRole =
+    typeof source.created_by_role === 'string' && source.created_by_role.trim()
+      ? source.created_by_role.trim().slice(0, 80)
+      : 'system';
+  const revokedReason =
+    typeof source.revoked_reason === 'string' && source.revoked_reason.trim()
+      ? source.revoked_reason.trim().slice(0, 240)
+      : null;
+
+  let repaired = 0;
+  const validCreated = firstValidDate(source.created_at);
+  let createdAt: string;
+  if (validCreated) {
+    createdAt = validCreated;
+  } else {
+    createdAt = firstValidDate(source.created_at, source.last_scanned_at, savedAt, now) ?? now;
+    repaired += 1;
+  }
+
+  let lastScannedAt: string | null = null;
+  if (source.last_scanned_at !== undefined && source.last_scanned_at !== null) {
+    const validLastScanned = firstValidDate(source.last_scanned_at);
+    if (validLastScanned) {
+      lastScannedAt = validLastScanned;
+    } else {
+      lastScannedAt = firstValidDate(source.last_scanned_at, createdAt, savedAt);
+      repaired += 1;
+    }
+  }
+
+  return {
+    record: {
+      code,
+      kind,
+      target_key: targetKey,
+      label,
+      canonical_path: canonicalPath,
+      external_redir_url: externalUrl,
+      external_redir_id: externalId,
+      status,
+      scan_count: scanCount,
+      created_by_role: createdByRole,
+      revoked_reason: revokedReason,
+      created_at: createdAt,
+      last_scanned_at: lastScannedAt,
+    },
+    repaired,
+  };
+}
+
+function sameShortLinkContent(a: ShortLinkRecord, b: ShortLinkRecord): boolean {
+  return (
+    a.code === b.code &&
+    a.kind === b.kind &&
+    a.target_key === b.target_key &&
+    a.label === b.label &&
+    a.canonical_path === b.canonical_path &&
+    a.external_redir_url === b.external_redir_url &&
+    a.external_redir_id === b.external_redir_id &&
+    a.status === b.status &&
+    a.scan_count === b.scan_count &&
+    a.created_by_role === b.created_by_role &&
+    a.revoked_reason === b.revoked_reason &&
+    a.created_at === b.created_at &&
+    a.last_scanned_at === b.last_scanned_at
+  );
+}
+
+function nextAvailableShortLinkCode(baseCode: string): string {
+  let suffixNumber = 2;
+  while (true) {
+    const suffix = `-${suffixNumber}`;
+    const candidate = `${baseCode.slice(0, Math.max(1, 48 - suffix.length))}${suffix}`;
+    if (!shortLinksStore.has(candidate)) return candidate;
+    suffixNumber += 1;
+  }
+}
+
+function hydrateShortLinks(saved: unknown): HydrationSummary {
+  shortLinksStore.clear();
+  targetKeyIndex.clear();
+  const summary: HydrationSummary = { store: 'short_links', kept: 0, discarded: 0, repaired: 0 };
+  const reasons: Record<string, number> = {};
+  const addReason = (reason: string) => {
+    reasons[reason] = (reasons[reason] ?? 0) + 1;
+  };
+
+  if (!Array.isArray(saved)) {
+    return summary;
+  }
+
+  const savedAt = getLoadedSnapshotSavedAt('short_links');
+  const now = new Date().toISOString();
+
+  for (const raw of saved) {
+    const hydrated = hydrateShortLinkRecord(raw, savedAt, now);
+    if (!hydrated.record) {
+      const reason = hydrated.reason ?? 'invalido';
+      recordDiscarded('short_links', raw, reason);
+      summary.discarded += 1;
+      addReason(reason);
+      continue;
+    }
+
+    const record = hydrated.record;
+    if (hydrated.repaired > 0) {
+      summary.repaired = (summary.repaired ?? 0) + hydrated.repaired;
+    }
+
+    const existing = shortLinksStore.get(record.code);
+    if (existing) {
+      if (sameShortLinkContent(existing, record)) {
+        recordDiscarded('short_links', raw, 'duplicado_identico');
+        summary.discarded += 1;
+        addReason('duplicado_identico');
+        continue;
+      }
+      const originalCode = record.code;
+      const reassignedCode = nextAvailableShortLinkCode(originalCode);
+      record.code = reassignedCode;
+      if (record.label === originalCode) record.label = reassignedCode;
+      shortLinksStore.set(reassignedCode, record);
+      summary.kept += 1;
+      summary.repaired = (summary.repaired ?? 0) + 1;
+      addReason('remapeo_codigo');
+      continue;
+    }
+
+    shortLinksStore.set(record.code, record);
+    summary.kept += 1;
+  }
+
+  if (Object.keys(reasons).length > 0) summary.reasons = reasons;
+
+  for (const record of shortLinksStore.values()) {
+    const indexKey = `${record.kind}:${record.target_key.toLowerCase()}`;
+    if (!targetKeyIndex.has(indexKey)) targetKeyIndex.set(indexKey, record.code);
+  }
+
+  return summary;
+}
+
+const shortLinksHydration = hydrateShortLinks(loadPersisted<unknown>('short_links'));
+flushDiscarded('short_links');
+logHydrationSummary(shortLinksHydration);
 
 function sanitizeCode(raw: string): string {
   return raw
@@ -96,7 +364,7 @@ export function getOrCreateShortLink(input: {
     throw new Error(`Invalid canonical path for ${input.kind}: must start with ${expectedPrefix}`);
   }
   // Never allow Phase 2 paths in short links
-  if (/reunification|fase2|phase2|persona|mascota/i.test(input.canonical_path)) {
+  if (PHASE_TWO_PATH.test(input.canonical_path)) {
     throw new Error('Phase 2 entities are strictly excluded from QR/short links.');
   }
 
@@ -160,7 +428,7 @@ export function recordShortLinkScan(code: string): ShortLinkRecord | null {
   if (!rec) return null;
   rec.scan_count += 1;
   rec.last_scanned_at = new Date().toISOString();
-  persistShortLinksState();
+  scheduleScanPersist();
   return rec;
 }
 
